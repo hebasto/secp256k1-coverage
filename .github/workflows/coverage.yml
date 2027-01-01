@@ -310,10 +310,10 @@ jobs:
           mkdir secp256k1
           tar -xzf source.tar.gz -C secp256k1 --strip-components=1
           rm source.tar.gz
-          # Show a tag as it is, and anything else as its commit ID.
+          # Show a tag as it is, and anything else as its short commit ID.
           case "$REF" in
             refs/tags/*) echo "${REF#refs/tags/}" ;;
-            *) cat commit.txt ;;
+            *) cut -c 1-12 commit.txt ;;
           esac > revision.txt
 
       - name: Generate merged gcovr report
@@ -427,7 +427,7 @@ jobs:
           }
           COMMIT="$(cat commit.txt)"
           {
-            echo "$REPOSITORY at [\`$(sed -E 's/^([0-9a-f]{12})[0-9a-f]{28}$/\1/' revision.txt)\`](https://github.com/$REPOSITORY/commit/$COMMIT)"
+            echo "$REPOSITORY at [\`$(cat revision.txt)\`](https://github.com/$REPOSITORY/commit/$COMMIT)"
             echo
             echo '| | Lines | Functions | Branches | HTML report |'
             echo '|:--|:-:|:-:|:-:|:-:|'
