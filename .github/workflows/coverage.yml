@@ -4,7 +4,8 @@ on:
     paths:
       - '.github/workflows/coverage.yml'
   # Meant to be dispatched daily by an external scheduler, as GitHub's own
-  # `schedule` event is unreliable.
+  # `schedule` event is unreliable. The scheduler should set
+  # `skip_published`.
   workflow_dispatch:
     inputs:
       repository:
@@ -17,6 +18,10 @@ on:
         required: true
         default: refs/heads/master
         type: string
+      skip_published:
+        description: 'Skip if the reports for this commit are already published'
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}${{ github.event_name != 'pull_request' && github.run_id || github.ref }}
@@ -33,8 +38,31 @@ env:
   LCOV_SHA256: 67a45db99b8ef0260c3fac9a2e3749fd8fa350a15e235dd3c29b356d97755c75
 
 jobs:
+  check:
+    name: 'Check published commit'
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.compare.outputs.skip }}
+
+    steps:
+      - name: Compare commits
+        id: compare
+        if: inputs.skip_published
+        # If either commit is unknown, the reports are created as usual.
+        run: |
+          LATEST="$(git ls-remote "https://github.com/$REPOSITORY" "$REF" | cut -f 1)"
+          PUBLISHED="$(curl --location --fail --retry 3 "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/${REF##*/}/gcov/commit.txt" || true)"
+          echo "Latest commit: $LATEST"
+          echo "Published commit: $PUBLISHED"
+          if [ -n "$LATEST" ] && [ "$LATEST" = "$PUBLISHED" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Skipped, as the reports for \`$(echo "$LATEST" | cut -c 1-12)\` are already published." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   gcov:
     name: 'GCC, ${{ matrix.config.name }}'
+    needs: check
+    if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-latest
     container: debian:stable-slim
     strategy: &CONFIGURATIONS
@@ -144,6 +172,8 @@ jobs:
 
   source-based:
     name: 'Clang, ${{ matrix.config.name }}'
+    needs: check
+    if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-latest
     container: debian:stable-slim
     strategy: *CONFIGURATIONS
