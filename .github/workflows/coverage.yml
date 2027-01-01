@@ -515,12 +515,18 @@ jobs:
         run: gh release download reports --pattern '*.tar.gz' --dir stored
 
       - name: Add the reports to the website
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           # The start page always links to the reports for master.
           test -f stored/master.tar.gz
           for archive in stored/*.tar.gz; do
             tar -xzf "$archive" -C site
           done
+          # Show the commit of the reports for master, and its date.
+          COMMIT="$(cat site/master/gcov/commit.txt)"
+          DATE="$(gh api "repos/bitcoin-core/secp256k1/commits/$COMMIT" --jq '.commit.committer.date[:10]')"
+          sed -i "s|<!-- Commit -->|<p>master is at <a href=\"https://github.com/bitcoin-core/secp256k1/commit/$COMMIT\">$(echo "$COMMIT" | cut -c 1-12)</a> ($DATE).</p>|" site/index.html
           # List the releases on the start page, the newest first.
           find site -mindepth 1 -maxdepth 1 -type d -name 'v*' -printf '%f\n' | sort --version-sort --reverse | while read -r version; do
             cat << EOF
