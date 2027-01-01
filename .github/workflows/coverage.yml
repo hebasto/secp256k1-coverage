@@ -1,0 +1,452 @@
+name: Coverage
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/coverage.yml'
+  # Meant to be dispatched daily by an external scheduler, as GitHub's own
+  # `schedule` event is unreliable.
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: 'Repository name with owner'
+        required: true
+        default: bitcoin-core/secp256k1
+        type: string
+      ref:
+        description: 'Repository reference: refs/heads/<branch>, refs/tags/<tag>, refs/pull/<PR>/head or <commit>'
+        required: true
+        default: refs/heads/master
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}${{ github.event_name != 'pull_request' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+env:
+  REPOSITORY: ${{ inputs.repository || 'bitcoin-core/secp256k1' }}
+  REF: ${{ inputs.ref || 'refs/heads/master' }}
+  # Installed from PyPI, as Debian stable has an older version. The version is
+  # pinned, as the steps below depend on the layout of gcovr's HTML.
+  GCOVR_VERSION: '8.9'
+  # Installed from the release tarball, as Debian stable has an older version.
+  LCOV_VERSION: '2.6'
+  LCOV_SHA256: 67a45db99b8ef0260c3fac9a2e3749fd8fa350a15e235dd3c29b356d97755c75
+
+jobs:
+  gcov:
+    name: 'GCC, ${{ matrix.config.name }}'
+    runs-on: ubuntu-latest
+    container: debian:stable-slim
+    strategy: &CONFIGURATIONS
+      fail-fast: false
+      matrix:
+        # The wide multiplication setting selects the field, scalar and
+        # 128-bit integer implementations, and the x86_64 assembly replaces
+        # C code in the 4x64 scalar implementation. No single build compiles
+        # all of that code, so these configurations together sweep it.
+        config:
+          - name: 'int128, x86_64 asm'
+            widemul: 'int128'
+            asm: 'x86_64'
+          - name: 'int128_struct, no asm'
+            widemul: 'int128_struct'
+            asm: 'OFF'
+          - name: 'int64, no asm'
+            widemul: 'int64'
+            asm: 'OFF'
+
+    steps:
+      - name: Annotate with workflow inputs
+        if: github.event_name == 'workflow_dispatch'
+        run: echo "::notice title=inputs::$REPOSITORY $REF"
+
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install --no-install-recommends -y ca-certificates cmake curl gcc libc6-dev make python3-venv
+
+      - &INSTALL_GCOVR
+        name: Install gcovr
+        run: |
+          python3 -m venv /opt/gcovr
+          /opt/gcovr/bin/pip install "gcovr==$GCOVR_VERSION"
+          echo /opt/gcovr/bin >> "$GITHUB_PATH"
+
+      - name: Toolchain versions
+        run: |
+          echo "Debian $(cat /etc/debian_version)"
+          for tool in gcc gcov gcovr cmake; do
+            "$tool" --version | sed -n 1p
+          done
+
+      - &FETCH_SOURCE
+        name: Fetch source tarball
+        run: |
+          curl --location --fail --retry 5 --retry-delay 30 --retry-all-errors --output source.tar.gz "https://github.com/$REPOSITORY/archive/$REF.tar.gz"
+          # `git archive` stores the commit ID in the pax global header,
+          # which occupies the first two 512-byte blocks of the tarball.
+          COMMIT="$(gzip -dc source.tar.gz | head -c 1024 | grep -a -o 'comment=[0-9a-f]\{40\}' | cut -d = -f 2)"
+          echo "Commit: $COMMIT"
+          test -n "$COMMIT"
+          echo "$COMMIT" > commit.txt
+          mkdir secp256k1
+          tar -xzf source.tar.gz -C secp256k1 --strip-components=1
+          rm source.tar.gz
+
+      - name: Configure
+        run: |
+          cmake -S secp256k1 -B build --preset dev-mode \
+            -DSECP256K1_BUILD_BENCHMARK=OFF \
+            -DSECP256K1_BUILD_EXAMPLES=OFF \
+            -DCMAKE_BUILD_TYPE=Coverage \
+            `# For the "keep" flags, see https://github.com/bitcoin-core/secp256k1/pull/2023.` \
+            -DSECP256K1_APPEND_CFLAGS="-fcondition-coverage -fkeep-inline-functions -fkeep-static-functions" \
+            -DSECP256K1_TEST_OVERRIDE_WIDE_MULTIPLY=${{ matrix.config.widemul }} \
+            -DSECP256K1_ASM=${{ matrix.config.asm }} \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+
+      - &BUILD
+        name: Build
+        run: cmake --build build --parallel "$(nproc)" --target noverify_tests exhaustive_tests
+
+      - name: Test
+        run: ctest --test-dir build --parallel "$(nproc)" --output-on-failure --no-tests=error
+
+      - name: Generate gcovr report
+        # The options follow the source tree's CONTRIBUTING.md. Only the
+        # library code is reported. The contrib snippets are compiled into the
+        # tests, but are not part of the library.
+        id: gcovr
+        run: |
+          # A UTC timestamp tells apart the reports downloaded from several
+          # runs.
+          echo "timestamp=$(date -u +%Y-%m-%d_%H-%M-%S)" >> "$GITHUB_OUTPUT"
+          mkdir coverage
+          # The commit ID, the GCC version and the JSON tracefile are for the
+          # "merge" job.
+          cp commit.txt coverage/
+          gcc -dumpfullversion > coverage/gcc-version.txt
+          gcovr --root secp256k1 \
+            --gcov-suspicious-hits-threshold=140737488355330 \
+            --merge-mode-functions=separate \
+            --exclude '(.+/)?contrib/' \
+            --exclude '(.+/)?(ctime_tests|test|unit_test)[^/]*$' \
+            --html-details coverage/index.html \
+            --json coverage/coverage.json \
+            --print-summary \
+            build
+
+      - name: Upload gcovr report
+        uses: actions/upload-artifact@v7
+        with:
+          name: gcov-coverage-${{ matrix.config.widemul }}-${{ steps.gcovr.outputs.timestamp }}
+          path: coverage/
+
+  source-based:
+    name: 'Clang, ${{ matrix.config.name }}'
+    runs-on: ubuntu-latest
+    container: debian:stable-slim
+    strategy: *CONFIGURATIONS
+
+    steps:
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install --no-install-recommends -y ca-certificates clang cmake curl libc6-dev libcapture-tiny-perl libclang-rt-dev libdatetime-perl libtimedate-perl llvm make patch
+
+      - &INSTALL_LCOV
+        name: Install LCOV
+        # The tools are Perl scripts that run from the unpacked tarball.
+        run: |
+          LCOV_TARBALL="lcov-${LCOV_VERSION}.tar.gz"
+          curl --location --fail --retry 5 --retry-delay 30 --retry-all-errors --remote-name "https://github.com/linux-test-project/lcov/releases/download/v${LCOV_VERSION}/${LCOV_TARBALL}"
+          echo "${LCOV_SHA256}  ${LCOV_TARBALL}" | sha256sum --check
+          mkdir /opt/lcov
+          tar -xf "${LCOV_TARBALL}" -C /opt/lcov --strip-components=1
+          rm "${LCOV_TARBALL}"
+          echo /opt/lcov/bin >> "$GITHUB_PATH"
+
+      - name: Toolchain versions
+        run: |
+          echo "Debian $(cat /etc/debian_version)"
+          for tool in clang llvm-cov lcov cmake; do
+            "$tool" --version | sed -n 1p
+          done
+
+      - *FETCH_SOURCE
+
+      - name: Patch source
+        # The macro checks at compile time that an argument is constant. Clang
+        # counts the branches of its `switch`, half of which are never taken.
+        # An `enum` makes the same check without branches. The number of lines
+        # must not change, as the "merge" job uses the unpatched source.
+        run: |
+          patch --directory=secp256k1 --strip=1 << 'EOF'
+          --- a/src/util.h
+          +++ b/src/util.h
+          @@ -88,10 +88,10 @@
+            */
+           #define ASSERT_INT_CONST_AND_DO(expr, stmt) do { \
+          -    switch(42) { \
+          -        /* C allows only integer constant expressions as case labels. */ \
+          -        case /* ERROR: integer argument is not constant */ (expr): \
+          -            break; \
+          -        default: ; \
+          -    } \
+          +    { \
+          +        enum { \
+          +            /* C allows only integer constant expressions as enumerators. */ \
+          +            int_const = /* ERROR: integer argument is not constant */ (expr) \
+          +        }; \
+          +    } \
+               stmt; \
+           } while(0)
+          EOF
+
+      - name: Configure
+        run: |
+          cmake -S secp256k1 -B build --preset dev-mode \
+            -DSECP256K1_BUILD_BENCHMARK=OFF \
+            -DSECP256K1_BUILD_EXAMPLES=OFF \
+            -DCMAKE_C_COMPILER=clang \
+            `# VERIFY enables checks whose failure branches are never taken.` \
+            -DSECP256K1_APPEND_CFLAGS="-fprofile-instr-generate -fcoverage-mapping -UVERIFY" \
+            -DSECP256K1_APPEND_LDFLAGS="-fprofile-instr-generate" \
+            -DSECP256K1_TEST_OVERRIDE_WIDE_MULTIPLY=${{ matrix.config.widemul }} \
+            -DSECP256K1_ASM=${{ matrix.config.asm }} \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+
+      - *BUILD
+
+      - name: Test
+        # Public functions have the same name in both binaries, so a shared
+        # profile would mix up their execution counts.
+        run: |
+          for binary in noverify_tests exhaustive_tests; do
+            LLVM_PROFILE_FILE="$PWD/profiles/$binary/%p.profraw" ctest --test-dir build --parallel "$(nproc)" --output-on-failure --no-tests=error --tests-regex "$binary"
+          done
+
+      - name: Export coverage
+        # The exclusions match the ones in the "gcov" job, plus the
+        # Wycheproof test vectors and the macros in the public headers, which
+        # only Clang counts as code.
+        #
+        # llvm-cov can export tracefiles itself, but it does not list the
+        # branches of a line in the same order for each binary, so merging
+        # them would mix up the branches.
+        run: |
+          mkdir coverage
+          cp commit.txt coverage/
+          clang -dumpversion > coverage/clang-version.txt
+          for binary in noverify_tests exhaustive_tests; do
+            llvm-profdata merge --sparse --output="$binary.profdata" "profiles/$binary"/*.profraw
+            # llvm2lcov does not use the expansions, which are most of the data.
+            llvm-cov export --format=text --skip-expansions \
+              --instr-profile="$binary.profdata" \
+              "build/bin/$binary" > "$binary.json"
+            # The consistency checks reject some of llvm-cov's data.
+            llvm2lcov --rc check_data_consistency=0 \
+              --branch-coverage \
+              --test-name "$binary" \
+              --exclude '*/contrib/*' \
+              --exclude '*/include/*' \
+              --exclude '*/src/wycheproof/*' \
+              --exclude '*/ctime_tests*' \
+              --exclude '*/test*' \
+              --exclude '*/unit_test*' \
+              --output "coverage/$binary.info" \
+              "$binary.json"
+            # Fail if there is nothing to report.
+            grep -q '^DA:' "coverage/$binary.info"
+          done
+
+      - name: Upload tracefiles
+        uses: actions/upload-artifact@v7
+        with:
+          name: source-based-coverage-${{ matrix.config.widemul }}
+          path: coverage/
+
+  merge:
+    # No single configuration compiles all of the library code, so this job
+    # merges the tracefiles of all of them into one report per compiler.
+    name: 'Coverage'
+    needs: [gcov, source-based]
+    runs-on: ubuntu-latest
+    container: debian:stable-slim
+
+    steps:
+      - name: Check out the website
+        uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install --no-install-recommends -y ca-certificates curl libcapture-tiny-perl libdatetime-perl libtimedate-perl python3-venv
+
+      - *INSTALL_GCOVR
+
+      - *INSTALL_LCOV
+
+      - name: Download gcovr reports
+        uses: actions/download-artifact@v8
+        with:
+          pattern: gcov-coverage-*
+          path: gcov-reports
+
+      - name: Download source-based tracefiles
+        uses: actions/download-artifact@v8
+        with:
+          pattern: source-based-coverage-*
+          path: source-based-reports
+
+      - name: Fetch source tarball
+        # gcovr reads the source files to render the report.
+        run: |
+          ls -l gcov-reports source-based-reports
+          cat gcov-reports/*/commit.txt source-based-reports/*/commit.txt | sort -u > commit.txt
+          cat commit.txt
+          # All configurations must have built the same commit.
+          test "$(wc -l < commit.txt)" -eq 1
+          grep -q -x '[0-9a-f]\{40\}' commit.txt
+          COMMIT="$(cat commit.txt)"
+          curl --location --fail --retry 5 --retry-delay 30 --retry-all-errors --output source.tar.gz "https://github.com/$REPOSITORY/archive/$COMMIT.tar.gz"
+          mkdir secp256k1
+          tar -xzf source.tar.gz -C secp256k1 --strip-components=1
+          rm source.tar.gz
+
+      - name: Generate merged gcovr report
+        id: gcovr
+        run: |
+          echo "timestamp=$(date -u +%Y-%m-%d_%H-%M-%S)" >> "$GITHUB_OUTPUT"
+          mkdir coverage
+          cp commit.txt coverage/
+          COMMIT="$(cat commit.txt)"
+          # gcovr does not expand wildcards in directory names.
+          set --
+          for tracefile in gcov-reports/*/coverage.json; do
+            set -- "$@" --add-tracefile "$tracefile"
+          done
+          gcovr --root secp256k1 "$@" \
+            --merge-mode-functions=separate \
+            --html-details coverage/index.html \
+            --html-title "GCC gcov-based code coverage of $REPOSITORY at $COMMIT" \
+            --print-summary > gcovr.log
+          cat gcovr.log
+          # gcovr takes the title as plain text, so turn the commit ID in
+          # the heading of each page into a link. The heading itself is a link
+          # to the index page, which has to end before the commit ID.
+          sed -i "s|^\( *GCC gcov-based code coverage of .* at \)$COMMIT\$|\1</a><a href=\"https://github.com/$REPOSITORY/commit/$COMMIT\">$COMMIT|" coverage/*.html
+          test -z "$(grep -L "/commit/$COMMIT\"" coverage/*.html)"
+          # Add the GCC version to the footer.
+          GCC_VERSION="$(sort -u gcov-reports/*/gcc-version.txt)"
+          sed -i "s|^\( *Created using \)<a |\1GCC $GCC_VERSION and <a |" coverage/*.html
+          test -z "$(grep -L "Created using GCC $GCC_VERSION and" coverage/*.html)"
+
+      - name: Upload merged gcovr report
+        id: upload-gcov
+        uses: actions/upload-artifact@v7
+        with:
+          name: merged-gcov-coverage-${{ steps.gcovr.outputs.timestamp }}
+          path: coverage/
+
+      - name: Generate merged source-based report
+        # llvm-cov loses lines when it merges builds that compile different
+        # parts of a file, so lcov merges its tracefiles instead.
+        run: |
+          set --
+          for tracefile in source-based-reports/*/*.info; do
+            set -- "$@" --add-tracefile "$tracefile"
+          done
+          # lcov's consistency checks reject some of llvm-cov's data.
+          cat << 'EOF' > lcovrc
+          branch_coverage = 1
+          check_data_consistency = 0
+          EOF
+          lcov --config-file lcovrc "$@" --output-file source-based.info
+          # Each binary has its own copy of a static function, so count the
+          # functions that are defined at the same place as one.
+          genhtml --config-file lcovrc source-based.info \
+            --filter brace,blank,function,region \
+            --merge-aliases \
+            --flat \
+            --show-details \
+            --prefix "$PWD/secp256k1" \
+            --header-title "Clang source-based code coverage" \
+            --title "$REPOSITORY at $(cat commit.txt)" \
+            --footer "Generated by: Clang $(sort -u source-based-reports/*/clang-version.txt) and <a href=\"https://github.com/linux-test-project/lcov\">LCOV version $LCOV_VERSION</a>" \
+            --output-directory source-based-coverage > genhtml.log
+          cat genhtml.log
+
+      - name: Upload merged source-based report
+        id: upload-source-based
+        uses: actions/upload-artifact@v7
+        with:
+          name: merged-source-based-coverage-${{ steps.gcovr.outputs.timestamp }}
+          path: source-based-coverage/
+
+      - name: Add the reports to the website
+        run: |
+          mkdir site/master
+          mv coverage site/master/gcov
+          mv source-based-coverage site/master/source-based
+          # The reports' pages name no icon.
+          find site/master -name '*.html' -exec sed -i 's|<head>|<head>\n    <link rel="icon" type="image/svg+xml" href="/${{ github.event.repository.name }}/favicon.svg">|' {} +
+          # Fail if any page has been left without the icon.
+          test -z "$(grep -r -L --include='*.html' 'rel="icon"' site)"
+
+      - name: Upload merged reports for GitHub Pages
+        # The "publish" job deploys this artifact. An artifact download needs
+        # a GitHub login and is a zip, whereas a Pages site can be browsed by
+        # anyone.
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site/
+
+      - name: Write job summary
+        env:
+          GCOV_ARTIFACT_URL: ${{ steps.upload-gcov.outputs.artifact-url }}
+          SOURCE_BASED_ARTIFACT_URL: ${{ steps.upload-source-based.outputs.artifact-url }}
+        run: |
+          # The two approaches count different totals, so show the uncovered
+          # counts, which are easier to compare.
+          #
+          # gcovr prints, for example, "lines: 98.7% (5053 out of 5120)", and
+          # genhtml prints "  lines.......: 98.7% (5053 of 5120 lines)".
+          totals() {
+            for kind in lines functions branches; do
+              sed -n -E "s/^ *$kind\.*: ([0-9.]+%) \(([0-9]+) (out )?of ([0-9]+).*/\1 \2 \4/p" "$1"
+            done | while read -r percentage covered total; do
+              printf '%s (%d uncovered) | ' "$percentage" "$((total - covered))"
+            done
+          }
+          COMMIT="$(cat commit.txt)"
+          {
+            echo "$REPOSITORY at [\`$(echo "$COMMIT" | cut -c 1-12)\`](https://github.com/$REPOSITORY/commit/$COMMIT)"
+            echo
+            echo '| | Lines | Functions | Branches | HTML report |'
+            echo '|:--|:-:|:-:|:-:|:-:|'
+            echo "| GCC + gcov | $(totals gcovr.log)[Download]($GCOV_ARTIFACT_URL) |"
+            echo "| Clang, source-based | $(totals genhtml.log)[Download]($SOURCE_BASED_ARTIFACT_URL) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    # Publishes the merged reports to GitHub Pages, replacing the previous
+    # ones. The repository's Pages source must be "GitHub Actions".
+    name: 'Publish reports'
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.repository == 'bitcoin-core/secp256k1' &&
+      inputs.ref == 'refs/heads/master'
+    needs: merge
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
