@@ -465,24 +465,15 @@ jobs:
             gh release create reports --title 'Reports' --notes 'The reports published on the website. Updated by the "Coverage" workflow.'
           gh release upload reports packed/*.tar.gz --clobber
 
-  publish:
-    # Publishes all stored reports to GitHub Pages. The repository's Pages
-    # source must be "GitHub Actions".
-    name: 'Publish reports'
+  website:
+    # Builds the website from all stored reports. This is separate from the
+    # "publish" job, as GitHub may not list a new artifact at once, and a
+    # re-run of a failed deployment must not upload the artifact again.
+    name: 'Build website'
     needs: store
     runs-on: ubuntu-latest
-    # If several runs wait here, GitHub cancels all but the newest one, which
-    # publishes the reports of the others too.
-    concurrency:
-      group: publish
-      cancel-in-progress: false
     permissions:
       contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
       - name: Check out the website
@@ -517,6 +508,25 @@ jobs:
         with:
           path: site/
 
+  publish:
+    # Publishes the website to GitHub Pages. The repository's Pages source
+    # must be "GitHub Actions".
+    name: 'Publish reports'
+    needs: website
+    runs-on: ubuntu-latest
+    # Deployments must not overlap. If several runs wait here, GitHub cancels
+    # all but the newest one.
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
