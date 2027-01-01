@@ -275,9 +275,6 @@ jobs:
     container: debian:stable-slim
 
     steps:
-      - name: Check out the website
-        uses: actions/checkout@v7
-
       - name: Install dependencies
         run: |
           apt-get update
@@ -384,23 +381,26 @@ jobs:
           name: merged-source-based-coverage-${{ steps.gcovr.outputs.timestamp }}
           path: source-based-coverage/
 
-      - name: Add the reports to the website
+      - name: Pack the reports for the website
         run: |
-          mkdir site/master
-          mv coverage site/master/gcov
-          mv source-based-coverage site/master/source-based
+          # For example, "master" or "v0.8.0".
+          VERSION="${REF##*/}"
+          mkdir "$VERSION"
+          mv coverage "$VERSION/gcov"
+          mv source-based-coverage "$VERSION/source-based"
           # The reports' pages name no icon.
-          find site/master -name '*.html' -exec sed -i 's|<head>|<head>\n    <link rel="icon" type="image/svg+xml" href="/${{ github.event.repository.name }}/favicon.svg">|' {} +
+          find "$VERSION" -name '*.html' -exec sed -i 's|<head>|<head>\n    <link rel="icon" type="image/svg+xml" href="/${{ github.event.repository.name }}/favicon.svg">|' {} +
           # Fail if any page has been left without the icon.
-          test -z "$(grep -r -L --include='*.html' 'rel="icon"' site)"
+          test -z "$(grep -r -L --include='*.html' 'rel="icon"' "$VERSION")"
+          mkdir packed
+          tar -czf "packed/$VERSION.tar.gz" "$VERSION"
 
-      - name: Upload merged reports for GitHub Pages
-        # The "publish" job deploys this artifact. An artifact download needs
-        # a GitHub login and is a zip, whereas a Pages site can be browsed by
-        # anyone.
-        uses: actions/upload-pages-artifact@v5
+      - name: Upload packed reports
+        uses: actions/upload-artifact@v7
         with:
-          path: site/
+          name: packed-reports
+          path: packed/
+          retention-days: 1
 
       - name: Write job summary
         env:
@@ -429,17 +429,49 @@ jobs:
             echo "| Clang, source-based | $(totals genhtml.log)[Download]($SOURCE_BASED_ARTIFACT_URL) |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  publish:
-    # Publishes the merged reports to GitHub Pages, replacing the previous
-    # ones. The repository's Pages source must be "GitHub Actions".
-    name: 'Publish reports'
+  store:
+    # A deployment replaces the whole website, so the reports for all versions
+    # are kept as files of a single GitHub release.
+    name: 'Store reports'
     if: >-
       github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
       inputs.repository == 'bitcoin-core/secp256k1' &&
-      inputs.ref == 'refs/heads/master'
+      (inputs.ref == 'refs/heads/master' || startsWith(inputs.ref, 'refs/tags/v'))
     needs: merge
     runs-on: ubuntu-latest
     permissions:
+      contents: write
+
+    steps:
+      - name: Download packed reports
+        uses: actions/download-artifact@v8
+        with:
+          name: packed-reports
+          path: packed
+
+      - name: Add the reports to the GitHub release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view reports > /dev/null ||
+            gh release create reports --title 'Reports' --notes 'The reports published on the website. Updated by the "Coverage" workflow.'
+          gh release upload reports packed/*.tar.gz --clobber
+
+  publish:
+    # Publishes all stored reports to GitHub Pages. The repository's Pages
+    # source must be "GitHub Actions".
+    name: 'Publish reports'
+    needs: store
+    runs-on: ubuntu-latest
+    # If several runs wait here, GitHub cancels all but the newest one, which
+    # publishes the reports of the others too.
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
@@ -447,6 +479,38 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
+      - name: Check out the website
+        uses: actions/checkout@v7
+
+      - name: Download stored reports
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download reports --pattern '*.tar.gz' --dir stored
+
+      - name: Add the reports to the website
+        run: |
+          # The start page always links to the reports for master.
+          test -f stored/master.tar.gz
+          for archive in stored/*.tar.gz; do
+            tar -xzf "$archive" -C site
+          done
+          # List the releases on the start page, the newest first.
+          find site -mindepth 1 -maxdepth 1 -type d -name 'v*' -printf '%f\n' | sort --version-sort --reverse | while read -r version; do
+            cat << EOF
+              <tr>
+                <td><a href="https://github.com/bitcoin-core/secp256k1/tree/$version">$version</a></td>
+                <td><a href="$version/gcov/">GCC + gcov</a></td>
+                <td><a href="$version/source-based/">Clang, source-based</a></td>
+              </tr>
+          EOF
+          done > releases.html
+          sed -i -e '/<!-- Releases -->/r releases.html' -e '/<!-- Releases -->/d' site/index.html
+
+      - name: Upload the website
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site/
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
