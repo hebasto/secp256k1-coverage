@@ -2,6 +2,8 @@
 
 [Test coverage reports](https://hebasto.github.io/secp256k1-coverage/) for [libsecp256k1](https://github.com/bitcoin-core/secp256k1), which [aims](https://github.com/bitcoin-core/secp256k1/blob/master/CONTRIBUTING.md#coverage) to have full coverage of reachable lines and branches.
 
+There are two reports, which are made in different ways. They count lines and branches differently, so their percentages can't be compared.
+
 ## GCC + gcov
 
 This report follows the upstream [documentation](https://github.com/bitcoin-core/secp256k1/blob/master/CONTRIBUTING.md#coverage), which describes coverage builds with GCC and recommends gcovr for the report. A developer can therefore reproduce it locally.
@@ -15,6 +17,19 @@ The drawbacks come from how gcov works:
 - It measures a build without optimisation, which differs from the library that people use. For example, code that is written to avoid branches can still show branches in the report.
 - It counts per line. Statements that share a line can't be told apart, and the code of a macro counts for the line that uses it.
 - The numbers depend on the GCC version.
+
+## Clang, source-based
+
+This report is a second, independent measurement. Clang derives coverage from the structure of the source code, not from the compiled code:
+
+- It measures a build with optimisation, like the library that people use.
+- Its branches are the conditions that are written in the code.
+
+The drawbacks:
+
+- The upstream documentation doesn't describe this method, and it needs more tools, so it's harder to reproduce locally.
+- One macro in `src/util.h` is changed before the build. Clang counts the branches of its compile-time check, half of which can never run.
+- A `for` loop without a condition is shown as uncovered if its increment never runs ([#11](https://github.com/hebasto/secp256k1-coverage/issues/11)).
 
 ## Tools
 
